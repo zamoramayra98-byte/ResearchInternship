@@ -1,332 +1,178 @@
 #!/bin/bash
 
-# ============================================================
-# Multi-subject, multi-session SPC + MELODIC ICA pipeline
-# Creates component masks and extracts Breathhold SPC signals.
-# ANTs transformations have been removed.
-# ============================================================
-
 set -Eeuo pipefail
 shopt -s nullglob
 
-# ------------------------------------------------------------
-# 1. Subjects, sessions, and tasks
-# ------------------------------------------------------------
-
 subjects=("sub-01" "sub-02" "sub-03" "sub-04" "sub-05" "sub-06")
-
-sessions=("ses-01" "ses-02" "ses-03" "ses-04"
-          "ses-05" "ses-06" "ses-07" "ses-08")
-
+sessions=("ses-01" "ses-02" "ses-03" "ses-04" "ses-05" "ses-06" "ses-07" "ses-08")
 tasks=("simon" "rest" "breathhold")
-
 numbercomponents=30
 
-# ------------------------------------------------------------
-# 2. Paths inside Apptainer
-# ------------------------------------------------------------
+DATA_DIR="/Neurodata/M3PI/derivatives/vessels"
+OUTPUT_ROOT="/Neurodata/M3PI/derivatives/Mayra_derivatives/vessels/vessels_melodic"
 
-DATA_DIR="/data/vessels"
-OUTPUT_ROOT="/data/Mayra_derivatives/vessels/vessels_melodic"
-
-# Acquisition and post-processing parameters
-ICA_TR=1.5
-TARGET_TR=0.5
-
-DISCARD_POINTS=66
-WINDOW_POINTS=116
-REPETITIONS=6
-
-# Threshold for binarizing each MELODIC component map
-IC_THRESHOLD=2.3
-
-# ------------------------------------------------------------
-# 3. Validate directories and required commands
-# ------------------------------------------------------------
+# ANTs transforms functional space -> vessel space (EDIT; Alesia's code
+# was not available). Placeholders: @SUBJECT@, @SESSION@ (session whose
+# brain mask is used). ANTs applies the LAST transform first; use
+# "[file,1]" for an inverse affine. Empty = skip the vessel-space step.
+TRANSFORM_SPECS=()
 
 if [[ ! -d "$DATA_DIR" ]]; then
     echo "ERROR: Input directory not found: $DATA_DIR"
+    echo "Is the dataset bound into the container? (see apptainer --bind)"
     exit 1
 fi
 
-mkdir -p "$OUTPUT_ROOT"
-
-if [[ ! -w "$OUTPUT_ROOT" ]]; then
-    echo "ERROR: Output directory is not writable: $OUTPUT_ROOT"
+if ! mkdir -p "$OUTPUT_ROOT" 2>/dev/null || [[ ! -w "$OUTPUT_ROOT" ]]; then
+    echo "ERROR: Cannot create/write output directory: $OUTPUT_ROOT"
+    echo "Bind the parent folder writable (no ':ro') when starting Apptainer."
     exit 1
 fi
-
-for command_name in fslmaths fslmerge fslval melodic fslsplit fslmeants 3dTproject; do
-    if ! command -v "$command_name" >/dev/null 2>&1; then
-        echo "ERROR: Required command not found: $command_name"
-        exit 1
-    fi
-done
-
-echo "Input directory:  $DATA_DIR"
-echo "Output directory: $OUTPUT_ROOT"
-
-# ------------------------------------------------------------
-# 4. Process each subject
-# ------------------------------------------------------------
 
 for subject in "${subjects[@]}"; do
 
-    echo "================================================"
-    echo "Processing subject: $subject"
-    echo "================================================"
-
     subject_out="${OUTPUT_ROOT}/${subject}"
-    mkdir -p "$subject_out"
+    vessel_ref="${DATA_DIR}/${subject}/ses-7T/reg/${subject}_vesselref.nii.gz"
 
     # --------------------------------------------------------
-    # 5. Calculate SPC and run MELODIC for each task
+    # 1-3. SPC, concatenation, MELODIC (all tasks incl. breathhold)
     # --------------------------------------------------------
 
     for task in "${tasks[@]}"; do
 
-        echo "----------------------------------------------"
-        echo "Subject: $subject | Task: $task"
-        echo "----------------------------------------------"
+        echo "== ${subject} ${task} =="
 
         task_out="${subject_out}/${task}"
         mkdir -p "$task_out"
 
         func_list=()
         mask=""
-
-        # ----------------------------------------------------
-        # 6. Process sessions
-        # ----------------------------------------------------
+        mask_session=""
 
         for session in "${sessions[@]}"; do
 
-            echo "Checking ${subject} ${session} ${task}"
-
             func_dir="${DATA_DIR}/${subject}/${session}/func"
-
             func="${func_dir}/00.${subject}_${session}_task-${task}_optcom_native_preprocessed.nii.gz"
-
             session_mask="${DATA_DIR}/${subject}/${session}/reg/sbref_brain_mask.nii.gz"
-
-            # Check the mask BEFORE selecting it.
-            if [[ ! -f "$session_mask" ]]; then
-                echo "WARNING: Brain mask not found: $session_mask"
-                continue
-            fi
-
-            # Select the first available valid session mask.
-            if [[ -z "$mask" ]]; then
-                mask="$session_mask"
-            fi
-
-            if [[ ! -f "$func" ]]; then
-                echo "WARNING: Functional image not found: $func"
-                continue
-            fi
-
             nuisance_file="${func_dir}/${subject}_${session}_task-${task}_optcom_nuisreg_mat.1D"
 
-            if [[ ! -f "$nuisance_file" ]]; then
-                echo "WARNING: Nuisance regression file not found:"
-                echo "  $nuisance_file"
-                echo "Skipping this session."
+            if [[ ! -f "$session_mask" || ! -f "$func" || ! -f "$nuisance_file" ]]; then
+                echo "WARNING: missing input for ${subject} ${session} ${task}, skipping"
                 continue
             fi
 
-            # ------------------------------------------------
-            # 6a. Nuisance regression
-            # ------------------------------------------------
+            if [[ -z "$mask" ]]; then
+                mask="$session_mask"
+                mask_session="$session"
+            fi
 
-            echo "Nuisance regression: ${subject} ${session} ${task}"
-
+            # Nuisance regression (temporal mean restored afterwards)
             nuisance_mean="${task_out}/${subject}_${session}_${task}_avgfornuisance.nii.gz"
-
             denoised="${task_out}/${subject}_${session}_task-${task}_denoised_bold.nii.gz"
 
             fslmaths "$func" -Tmean "$nuisance_mean"
-
-            3dTproject \
-                -polort -1 \
-                -input "$func" \
-                -mask "$mask" \
-                -ort "$nuisance_file" \
-                -prefix "$denoised" \
-                -overwrite
-
-            if [[ ! -f "$denoised" ]]; then
-                echo "ERROR: Denoised image not created: $denoised"
-                exit 1
-            fi
-
-            # Restore the temporal mean after nuisance regression.
+            3dTproject -polort -1 -input "$func" -mask "$mask" \
+                -ort "$nuisance_file" -prefix "$denoised" -overwrite
             fslmaths "$denoised" -add "$nuisance_mean" "$denoised"
 
-            func="$denoised"
-
-            # ------------------------------------------------
-            # 7. Calculate SPC
-            # SPC = (functional - temporal mean) / temporal mean
-            # ------------------------------------------------
-
+            # SPC = (func - mean) / mean
             spc="${task_out}/${subject}_${session}_${task}_spc.nii.gz"
             mean="${task_out}/${subject}_${session}_${task}_mean.nii.gz"
 
-            echo "Calculating SPC: ${subject} ${session} ${task}"
-
-            fslmaths "$func" -Tmean "$mean"
-            fslmaths "$func" -sub "$mean" -div "$mean" "$spc"
-
-            if [[ ! -f "$spc" ]]; then
-                echo "ERROR: SPC image was not created: $spc"
-                exit 1
-            fi
+            fslmaths "$denoised" -Tmean "$mean"
+            fslmaths "$denoised" -sub "$mean" -div "$mean" "$spc"
 
             func_list+=("$spc")
 
         done
 
-        # ----------------------------------------------------
-        # 8. Check that enough runs were found
-        # ----------------------------------------------------
-
         if [[ "${#func_list[@]}" -lt 2 ]]; then
-            echo "WARNING: Fewer than two usable runs for ${subject} ${task}."
-            echo "Skipping concatenation and MELODIC."
+            echo "WARNING: fewer than two usable runs for ${subject} ${task}, skipping"
             continue
         fi
 
-        if [[ -z "$mask" || ! -f "$mask" ]]; then
-            echo "ERROR: No valid brain mask for ${subject} ${task}."
-            continue
-        fi
-
-        # ----------------------------------------------------
-        # 9. Concatenate SPC runs
-        # ----------------------------------------------------
+        echo "$mask_session" > "${task_out}/mask_session.txt"
 
         concatenated="${task_out}/concatenated_func_${task}.nii.gz"
-
         TR=$(fslval "${func_list[0]}" pixdim4)
+        fslmerge -tr "$concatenated" "${func_list[@]}" "$TR"
 
-        echo "Concatenating SPC runs for ${subject} ${task}"
-
-        fslmerge -tr \
-            "$concatenated" \
-            "${func_list[@]}" \
-            "$TR"
-
-        # ----------------------------------------------------
-        # 10. Run MELODIC
-        # ----------------------------------------------------
-
-        melodic_output="${task_out}/${subject}_${task}${numbercomponents}_melodic"
-
-        echo "Running MELODIC with ${numbercomponents} components"
-        echo "Output: $melodic_output"
-
-        melodic \
-            -i "$concatenated" \
-            -o "$melodic_output" \
-            -m "$mask" \
-            --report \
-            --nobet \
-            --Ostats \
-            --dim="$numbercomponents"
-
-        echo "Finished MELODIC: ${subject} ${task}"
+        melodic -i "$concatenated" \
+            -o "${task_out}/${subject}_${task}${numbercomponents}_melodic" \
+            -m "$mask" --report --nobet --Ostats --dim="$numbercomponents"
 
     done
 
     # --------------------------------------------------------
-    # 11. Create component masks and extract Breathhold signals
+    # 4-7. Masks, vessel space, split, breathhold time series
     # --------------------------------------------------------
 
     for task in "${tasks[@]}"; do
 
         task_out="${subject_out}/${task}"
-
         melodic_output="${task_out}/${subject}_${task}${numbercomponents}_melodic"
-
-        ic_maps="${melodic_output}/melodic_IC.nii.gz"
         ic_masks="${melodic_output}/IC_masks.nii.gz"
         split_dir="${melodic_output}/IC_masks_split"
 
-        if [[ ! -f "$ic_maps" ]]; then
-            echo "WARNING: MELODIC maps not found: $ic_maps"
-            echo "Skipping component extraction for ${task}."
+        if [[ ! -f "${melodic_output}/melodic_IC.nii.gz" ]]; then
+            echo "WARNING: no MELODIC output for ${subject} ${task}, skipping"
             continue
         fi
 
-        # ----------------------------------------------------
-        # 12. Threshold and split the 4D component maps
-        # ----------------------------------------------------
+        # 4. Binarize the thresholded maps written by --Ostats
+        #    (thresh_zstatN, merged in numeric order; positive voxels)
+        bin_files=()
+        for (( i = 1; i <= numbercomponents; i++ )); do
+            bin_file="${melodic_output}/IC_bin_$(printf '%04d' "$i").nii.gz"
+            fslmaths "${melodic_output}/stats/thresh_zstat${i}.nii.gz" -thr 0 -bin "$bin_file"
+            bin_files+=("$bin_file")
+        done
+        fslmerge -t "$ic_masks" "${bin_files[@]}"
 
+        # 6. Split into one mask per component (functional space)
         mkdir -p "$split_dir"
-
-        echo "Thresholding component maps at ${IC_THRESHOLD}"
-
-        fslmaths "$ic_maps" \
-            -thr "$IC_THRESHOLD" \
-            -bin "$ic_masks"
-
-        # Remove old split masks so stale components are not used.
         rm -f "${split_dir}"/IC_mask_*.nii.gz
-
         fslsplit "$ic_masks" "${split_dir}/IC_mask_" -t
-
         component_masks=("${split_dir}"/IC_mask_*.nii.gz)
 
-        if [[ "${#component_masks[@]}" -eq 0 ]]; then
-            echo "WARNING: No component masks created for ${subject} ${task}."
-            continue
+        # 5. Transform to vessel space, then split
+        if [[ "${#TRANSFORM_SPECS[@]}" -gt 0 ]]; then
+            mask_session=$(<"${task_out}/mask_session.txt")
+            transform_args=()
+            for spec in "${TRANSFORM_SPECS[@]}"; do
+                spec="${spec//@SUBJECT@/$subject}"
+                spec="${spec//@SESSION@/$mask_session}"
+                transform_args+=(-t "$spec")
+            done
+
+            vessel_split_dir="${melodic_output}/IC_masks_vessel_split"
+            mkdir -p "$vessel_split_dir"
+            rm -f "${vessel_split_dir}"/IC_mask_vessel_*.nii.gz
+
+            antsApplyTransforms -d 3 -e 3 \
+                -i "$ic_masks" -r "$vessel_ref" \
+                -o "${melodic_output}/IC_masks_vessel.nii.gz" \
+                -n NearestNeighbor "${transform_args[@]}"
+
+            fslsplit "${melodic_output}/IC_masks_vessel.nii.gz" \
+                "${vessel_split_dir}/IC_mask_vessel_" -t
+        else
+            echo "WARNING: TRANSFORM_SPECS empty, no vessel-space masks"
         fi
 
-        echo "Created ${#component_masks[@]} component masks."
-
-        # ----------------------------------------------------
-        # 13. Extract Breathhold SPC time series
-        # ----------------------------------------------------
-        # Use this task's component masks to sample each session's
-        # Breathhold SPC image.
-        #
-        # No ANTs transformations are performed.
-        # Component masks and SPC images must be in the same
-        # spatial reference for fslmeants results to be valid.
-        # ----------------------------------------------------
-
+        # 7. Average breathhold SPC time series per component
         for session in "${sessions[@]}"; do
 
             breathhold_spc="${subject_out}/breathhold/${subject}_${session}_breathhold_spc.nii.gz"
-
-            if [[ ! -f "$breathhold_spc" ]]; then
-                echo "WARNING: Breathhold SPC not found: $breathhold_spc"
-                continue
-            fi
+            [[ -f "$breathhold_spc" ]] || continue
 
             timeseries_dir="${melodic_output}/breathhold_timeseries/${session}"
-
-            analysis_dir="${melodic_output}/breathhold_analysis/${session}"
-
-            mkdir -p "$timeseries_dir" "$analysis_dir"
+            mkdir -p "$timeseries_dir"
 
             for component_mask in "${component_masks[@]}"; do
-
-                component_name=$(basename "$component_mask" .nii.gz)
-
-                timeseries_file="${timeseries_dir}/${component_name}.txt"
-
-                echo "Extracting ${component_name}: ${subject} ${session} ${task}"
-
-                fslmeants \
-                    -i "$breathhold_spc" \
-                    -m "$component_mask" \
-                    -o "$timeseries_file"
-
-                if [[ ! -s "$timeseries_file" ]]; then
-                    echo "WARNING: Time series is empty: $timeseries_file"
-                fi
-
+                name=$(basename "$component_mask" .nii.gz)
+                fslmeants -i "$breathhold_spc" -m "$component_mask" \
+                    -o "${timeseries_dir}/${name}.txt"
             done
 
         done
@@ -335,6 +181,4 @@ for subject in "${subjects[@]}"; do
 
 done
 
-echo "================================================"
-echo "SPC and MELODIC pipeline finished."
-echo "================================================"
+echo "Pipeline finished. Next: vessel_analysis.py"
